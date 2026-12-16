@@ -2,10 +2,13 @@ import asyncio
 import html
 import logging
 import os
+import re
 import sqlite3
 import time
+from io import BytesIO
 
 import httpx
+from PIL import Image, ImageDraw, ImageFont
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO
@@ -21,7 +24,7 @@ MAIN_CHANNEL = int(_main) if _main.lstrip("-").isdigit() else _main
 DATA_DIR = os.environ.get("DATA_DIR", ".")
 CHAINS = {
     c.strip().upper()
-    for c in os.environ.get("CHAINS", "BSC,ETH,ROBINHOOD").split(",")
+    for c in os.environ.get("CHAINS", "BSC,ETH,ROBINHOOD,SOLANA").split(",")
     if c.strip()
 }
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))        # seconds
@@ -32,6 +35,14 @@ MAX_AGE_HOURS = float(os.environ.get("MAX_AGE_HOURS", "24"))      # only "new" p
 WATCH_HOURS = float(os.environ.get("WATCH_HOURS", "6"))           # keep re-checking a token this long
 MAX_POSTS_PER_CYCLE = int(os.environ.get("MAX_POSTS_PER_CYCLE", "5"))
 
+# Card image per alert (set CARD=0 in Railway to turn it off)
+CARD = os.environ.get("CARD", "1") == "1"
+FONT_FILE = os.environ.get("FONT_FILE", "font.ttf")  # optional bold .ttf in your repo
+
+# Fallback banner (only used if the card can't be made)
+BANNER_FILE = os.environ.get("BANNER_FILE", "banner.jpg")
+BANNER_URL = os.environ.get("BANNER_URL", "").strip()
+
 os.makedirs(DATA_DIR, exist_ok=True)
 
 FEEDS = [
@@ -40,6 +51,9 @@ FEEDS = [
 ]
 TOKENS_URL = "https://api.dexscreener.com/tokens/v1/{chain}/{addrs}"
 TG_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+TG_PHOTO_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+
+BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
 
 def chain_label(chain_id):
@@ -52,7 +66,21 @@ def chain_label(chain_id):
         label = "ETH"
     elif "robinhood" in c:
         label = "ROBINHOOD"
+    elif c == "solana":
+        label = "SOLANA"
     return label if label in CHAINS else None
+
+
+def norm(addr):
+    """EVM addresses are lowercased. Solana addresses are case-sensitive, so kept as is."""
+    addr = (addr or "").strip()
+    return addr.lower() if addr.startswith("0x") else addr
+
+
+def valid_addr(addr, chain_id):
+    if (chain_id or "").lower() == "solana":
+        return bool(BASE58_RE.match(addr))
+    return addr.startswith("0x") and len(addr) == 42
 
 
 # ---------- DUPLICATE STORAGE ----------
@@ -80,6 +108,7 @@ def unclaim(addr):
 pending = {}          # addr -> (chainId, first_seen_ts)
 dropped = set()       # addrs we gave up on
 known_chain_ids = set()
+banner_file_id = None  # Telegram file_id of the fallback banner, cached after first upload
 
 
 # ---------- HELPERS ----------
@@ -116,7 +145,7 @@ def best_pairs(pairs):
     for p in pairs or []:
         if not chain_label(p.get("chainId")):
             continue
-        addr = ((p.get("baseToken") or {}).get("address") or "").lower()
+        addr = norm((p.get("baseToken") or {}).get("address"))
         if not addr:
             continue
         liq = (p.get("liquidity") or {}).get("usd") or 0
@@ -180,7 +209,208 @@ def build_message(pair, addr):
     )
 
 
-async def send(client, text):
+# ---------- CARD IMAGE ----------
+CARD_W, CARD_H = 1280, 560
+C_BG = (0, 0, 0)
+C_BLUE = (30, 144, 255)
+C_WHITE = (255, 255, 255)
+C_GREY = (190, 190, 190)
+C_RED = (232, 52, 74)
+C_GREEN = (46, 204, 113)
+
+CHAIN_NAMES = {"SOLANA": "Solana", "BSC": "BSC", "ETH": "Ethereum", "ROBINHOOD": "Robinhood Chain"}
+CHAIN_COLORS = {
+    "SOLANA": (130, 80, 230),
+    "BSC": (240, 185, 11),
+    "ETH": (98, 126, 234),
+    "ROBINHOOD": (0, 200, 5),
+}
+
+FONT_PATHS = [
+    FONT_FILE,
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "DejaVuSans-Bold.ttf",
+]
+_fonts = {}
+
+
+def get_font(size):
+    if size in _fonts:
+        return _fonts[size]
+    font = None
+    for path in FONT_PATHS:
+        try:
+            font = ImageFont.truetype(path, size)
+            break
+        except Exception:
+            continue
+    if font is None:
+        font = ImageFont.load_default(size)  # built into Pillow 10.1+
+    _fonts[size] = font
+    return font
+
+
+def fit_font(draw, text, max_w, start, min_size):
+    size = start
+    while size > min_size:
+        f = get_font(size)
+        if draw.textlength(text, font=f) <= max_w:
+            return f
+        size -= 4
+    return get_font(min_size)
+
+
+def signed_pct(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None, C_GREY
+    return f"{v:+.2f}%", (C_RED if v < 0 else C_GREEN)
+
+
+def age_text(pair):
+    created = pair.get("pairCreatedAt")
+    if not created:
+        return None
+    mins = max(0, (time.time() * 1000 - created) / 60000)
+    if mins < 60:
+        return f"Age: {int(mins)}m"
+    if mins < 2880:
+        return f"Age: {mins / 60:.0f}h"
+    return f"Age: {mins / 1440:.0f}d"
+
+
+def make_card(pair, icon_bytes=None):
+    img = Image.new("RGB", (CARD_W, CARD_H), C_BG)
+    d = ImageDraw.Draw(img)
+
+    token = pair.get("baseToken") or {}
+    symbol = (token.get("symbol") or "???").strip()
+    name = (token.get("name") or "").strip()
+    chain = chain_label(pair.get("chainId")) or ""
+
+    # coin icon (or a colored circle with the first letter)
+    size, ix, iy = 130, 50, 40
+    placed = False
+    if icon_bytes:
+        try:
+            ic = Image.open(BytesIO(icon_bytes)).convert("RGBA").resize((size, size))
+            mask = Image.new("L", (size, size), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+            img.paste(ic, (ix, iy), mask)
+            placed = True
+        except Exception:
+            placed = False
+    if not placed:
+        d.ellipse((ix, iy, ix + size, iy + size), fill=CHAIN_COLORS.get(chain, (90, 90, 90)))
+        d.text((ix + size / 2, iy + size / 2), symbol[:1].upper(),
+               font=get_font(72), fill=C_WHITE, anchor="mm")
+
+    # title + subtitle
+    title = f"${symbol}"
+    if name and name.lower() != symbol.lower():
+        title += f"  ({name[:16]})"
+    d.text((210, 82), title, font=fit_font(d, title, 860, 78, 36), fill=C_WHITE, anchor="lm")
+    d.text((CARD_W - 50, 82), "24H", font=get_font(46), fill=C_WHITE, anchor="rm")
+    d.text((210, 142), f"{CHAIN_NAMES.get(chain, chain)}  •  Live Market Snapshot",
+           font=get_font(40), fill=C_WHITE, anchor="lm")
+
+    # numbers
+    mc = pair.get("marketCap") or pair.get("fdv")
+    vol = (pair.get("volume") or {}).get("h24")
+    liq = (pair.get("liquidity") or {}).get("usd")
+
+    mc_sub, mc_color = signed_pct((pair.get("priceChange") or {}).get("h24"))
+    t = (pair.get("txns") or {}).get("h24") or {}
+    n_tx = (t.get("buys") or 0) + (t.get("sells") or 0)
+    vol_sub = f"{n_tx:,} txns" if n_tx else None
+
+    columns = [
+        (50, "MCAP", fmt(mc), mc_sub, mc_color),
+        (460, "24H VOL", fmt(vol), vol_sub, C_GREY),
+        (870, "LIQUIDITY", fmt(liq), age_text(pair), C_GREY),
+    ]
+    for x, label, value, sub, color in columns:
+        d.text((x + 8, 280), label, font=get_font(58), fill=C_BLUE, anchor="lm")
+        d.text((x, 365), value, font=fit_font(d, value, 390, 112, 50), fill=C_WHITE, anchor="lm")
+        if sub:
+            d.text((x + 8, 470), sub, font=fit_font(d, sub, 390, 54, 30), fill=color, anchor="lm")
+
+    buf = BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+async def fetch_icon(client, pair):
+    url = ((pair.get("info") or {}).get("imageUrl") or "").strip()
+    if not url.startswith("https://"):
+        return None
+    try:
+        r = await client.get(url, timeout=15, follow_redirects=True)
+        if r.status_code == 200 and len(r.content) < 5_000_000:
+            return r.content
+    except Exception as e:
+        log.warning("Icon fetch failed: %s", e)
+    return None
+
+
+async def build_card(client, pair):
+    try:
+        icon = await fetch_icon(client, pair)
+        return await asyncio.to_thread(make_card, pair, icon)
+    except Exception:
+        log.exception("Card generation failed")
+        return None
+
+
+# ---------- SENDING ----------
+async def send_with_image(client, caption, card=None):
+    """Sends image + caption. True = sent, False = failed, None = no image available."""
+    global banner_file_id
+    data = {"chat_id": str(MAIN_CHANNEL), "caption": caption, "parse_mode": "HTML"}
+    files = None
+    using_card = False
+
+    if card:
+        files = {"photo": ("card.png", card, "image/png")}
+        using_card = True
+    elif banner_file_id:
+        data["photo"] = banner_file_id
+    elif BANNER_URL:
+        data["photo"] = BANNER_URL
+    elif os.path.exists(BANNER_FILE):
+        with open(BANNER_FILE, "rb") as f:
+            files = {"photo": (os.path.basename(BANNER_FILE), f.read())}
+    else:
+        return None
+
+    try:
+        r = await client.post(TG_PHOTO_URL, data=data, files=files, timeout=40)
+        if r.status_code != 200:
+            log.error("Telegram photo error: %s", r.text[:200])
+            return False
+        if not using_card and not banner_file_id:
+            photos = r.json().get("result", {}).get("photo") or []
+            if photos:
+                banner_file_id = photos[-1]["file_id"]
+        return True
+    except Exception as e:
+        log.error("Telegram photo send failed: %s", e)
+        return False
+
+
+async def send(client, text, pair=None):
+    # Try card (or fallback banner) + caption first. Captions max out at 1024 characters.
+    if len(text) <= 1024:
+        card = await build_card(client, pair) if (CARD and pair) else None
+        res = await send_with_image(client, text, card)
+        if res is True:
+            return True
+        # image missing or failed: fall back to the plain text message
+
     payload = {
         "chat_id": MAIN_CHANNEL,
         "text": text,
@@ -215,8 +445,8 @@ async def cycle(client):
                 log.info("DexScreener chainId seen: %s", chain_id)
             if not chain_label(chain_id):
                 continue
-            addr = (item.get("tokenAddress") or "").lower()
-            if not (addr.startswith("0x") and len(addr) == 42):
+            addr = norm(item.get("tokenAddress"))
+            if not valid_addr(addr, chain_id):
                 continue
             if addr in pending or addr in dropped or already_seen(addr):
                 continue
@@ -255,7 +485,7 @@ async def cycle(client):
                     if not claim(addr):
                         pending.pop(addr, None)
                         continue
-                    if await send(client, build_message(pair, addr)):
+                    if await send(client, build_message(pair, addr), pair):
                         log.info("Posted %s", addr)
                         posts += 1
                         await asyncio.sleep(1)
@@ -270,8 +500,8 @@ async def cycle(client):
 
 async def main():
     log.info(
-        "Scanner started | chains=%s | liq>=%s vol>=%s age<=%sh",
-        ",".join(sorted(CHAINS)), MIN_LIQUIDITY, MIN_VOLUME, MAX_AGE_HOURS,
+        "Scanner started | chains=%s | liq>=%s vol>=%s age<=%sh | card=%s",
+        ",".join(sorted(CHAINS)), MIN_LIQUIDITY, MIN_VOLUME, MAX_AGE_HOURS, CARD,
     )
     async with httpx.AsyncClient(headers={"User-Agent": "ape-scanner/1.0"}) as client:
         while True:
