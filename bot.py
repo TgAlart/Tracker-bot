@@ -35,11 +35,10 @@ MAX_AGE_HOURS = float(os.environ.get("MAX_AGE_HOURS", "24"))      # only "new" p
 WATCH_HOURS = float(os.environ.get("WATCH_HOURS", "6"))           # keep re-checking a token this long
 MAX_POSTS_PER_CYCLE = int(os.environ.get("MAX_POSTS_PER_CYCLE", "5"))
 
-# Card image per alert (set CARD=0 in Railway to turn it off)
-CARD = os.environ.get("CARD", "1") == "1"
+# Image on every alert: chart (DexScreener chart image) | card | banner | none
+# "chart" falls back to card, then banner, then plain text.
+IMAGE_MODE = os.environ.get("IMAGE_MODE", "chart").strip().lower()
 FONT_FILE = os.environ.get("FONT_FILE", "font.ttf")  # optional bold .ttf in your repo
-
-# Fallback banner (only used if the card can't be made)
 BANNER_FILE = os.environ.get("BANNER_FILE", "banner.jpg")
 BANNER_URL = os.environ.get("BANNER_URL", "").strip()
 
@@ -50,8 +49,13 @@ FEEDS = [
     "https://api.dexscreener.com/token-boosts/latest/v1",
 ]
 TOKENS_URL = "https://api.dexscreener.com/tokens/v1/{chain}/{addrs}"
+OG_URL = "https://cdn.dexscreener.com/token-images/og/{chain}/{pair}?timestamp={ts}"
 TG_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 TG_PHOTO_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
 
 BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
@@ -209,7 +213,7 @@ def build_message(pair, addr):
     )
 
 
-# ---------- CARD IMAGE ----------
+# ---------- CARD IMAGE (fallback) ----------
 CARD_W, CARD_H = 1280, 560
 C_BG = (0, 0, 0)
 C_BLUE = (30, 144, 255)
@@ -360,30 +364,77 @@ async def fetch_icon(client, pair):
 async def build_card(client, pair):
     try:
         icon = await fetch_icon(client, pair)
-        return await asyncio.to_thread(make_card, pair, icon)
+        content = await asyncio.to_thread(make_card, pair, icon)
+        return ("card.png", content, "image/png")
     except Exception:
         log.exception("Card generation failed")
         return None
 
 
+# ---------- CHART IMAGE (DexScreener) ----------
+async def fetch_chart_image(client, pair):
+    chain = pair.get("chainId")
+    pair_addr = pair.get("pairAddress")
+    if not chain or not pair_addr:
+        return None
+    for attempt in range(2):
+        url = OG_URL.format(chain=chain, pair=pair_addr, ts=int(time.time() * 1000))
+        try:
+            r = await client.get(
+                url, timeout=25, follow_redirects=True, headers={"User-Agent": BROWSER_UA}
+            )
+            ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if r.status_code == 200 and ctype.startswith("image/") and len(r.content) > 2000:
+                ext = "jpg" if "jpeg" in ctype or "jpg" in ctype else "png"
+                return (f"chart.{ext}", r.content, ctype)
+            log.warning(
+                "Chart image not ready (%s, %s, %s bytes)",
+                r.status_code, ctype, len(r.content),
+            )
+        except Exception as e:
+            log.warning("Chart image fetch failed: %s", e)
+        if attempt == 0:
+            await asyncio.sleep(3)
+    return None
+
+
+async def build_image(client, pair):
+    """Returns (filename, bytes, mime) or None."""
+    if not pair or IMAGE_MODE == "none":
+        return None
+    if IMAGE_MODE == "banner":
+        return None  # banner handled in send_with_image
+    if IMAGE_MODE == "chart":
+        img = await fetch_chart_image(client, pair)
+        if img:
+            return img
+        log.info("Chart image unavailable, using card instead")
+    return await build_card(client, pair)
+
+
 # ---------- SENDING ----------
-async def send_with_image(client, caption, card=None):
+async def send_with_image(client, caption, image=None):
     """Sends image + caption. True = sent, False = failed, None = no image available."""
     global banner_file_id
     data = {"chat_id": str(MAIN_CHANNEL), "caption": caption, "parse_mode": "HTML"}
     files = None
-    using_card = False
+    using_banner = False
 
-    if card:
-        files = {"photo": ("card.png", card, "image/png")}
-        using_card = True
+    if image:
+        fname, content, mime = image
+        files = {"photo": (fname, content, mime)}
+    elif IMAGE_MODE == "none":
+        return None
     elif banner_file_id:
         data["photo"] = banner_file_id
+        using_banner = True
     elif BANNER_URL:
         data["photo"] = BANNER_URL
+        using_banner = True
     elif os.path.exists(BANNER_FILE):
         with open(BANNER_FILE, "rb") as f:
             files = {"photo": (os.path.basename(BANNER_FILE), f.read())}
+        using_banner = True
     else:
         return None
 
@@ -392,7 +443,7 @@ async def send_with_image(client, caption, card=None):
         if r.status_code != 200:
             log.error("Telegram photo error: %s", r.text[:200])
             return False
-        if not using_card and not banner_file_id:
+        if using_banner and not banner_file_id:
             photos = r.json().get("result", {}).get("photo") or []
             if photos:
                 banner_file_id = photos[-1]["file_id"]
@@ -403,10 +454,10 @@ async def send_with_image(client, caption, card=None):
 
 
 async def send(client, text, pair=None):
-    # Try card (or fallback banner) + caption first. Captions max out at 1024 characters.
+    # Try image + caption first. Captions max out at 1024 characters.
     if len(text) <= 1024:
-        card = await build_card(client, pair) if (CARD and pair) else None
-        res = await send_with_image(client, text, card)
+        image = await build_image(client, pair)
+        res = await send_with_image(client, text, image)
         if res is True:
             return True
         # image missing or failed: fall back to the plain text message
@@ -500,8 +551,8 @@ async def cycle(client):
 
 async def main():
     log.info(
-        "Scanner started | chains=%s | liq>=%s vol>=%s age<=%sh | card=%s",
-        ",".join(sorted(CHAINS)), MIN_LIQUIDITY, MIN_VOLUME, MAX_AGE_HOURS, CARD,
+        "Scanner started | chains=%s | liq>=%s vol>=%s age<=%sh | image=%s",
+        ",".join(sorted(CHAINS)), MIN_LIQUIDITY, MIN_VOLUME, MAX_AGE_HOURS, IMAGE_MODE,
     )
     async with httpx.AsyncClient(headers={"User-Agent": "ape-scanner/1.0"}) as client:
         while True:
