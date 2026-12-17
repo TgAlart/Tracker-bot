@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 import os
 import re
@@ -41,6 +42,9 @@ IMAGE_MODE = os.environ.get("IMAGE_MODE", "chart").strip().lower()
 FONT_FILE = os.environ.get("FONT_FILE", "font.ttf")  # optional bold .ttf in your repo
 BANNER_FILE = os.environ.get("BANNER_FILE", "banner.jpg")
 BANNER_URL = os.environ.get("BANNER_URL", "").strip()
+
+# Link for the "Boost Token" button
+BOOST_URL = os.environ.get("BOOST_URL", "https://t.me/ApePumpBot").strip()
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -211,6 +215,21 @@ def build_message(pair, addr):
         f"Mc: {fmt(mc)} | Vol: {fmt(vol)}"
         f"{socials_line(pair)}"
     )
+
+
+def build_buttons(pair):
+    """Two inline buttons under every alert: View Chart + Boost Token."""
+    if not pair:
+        return None
+    url = (pair.get("url") or "").strip()
+    if not url.startswith("https://"):
+        url = f"https://dexscreener.com/{pair.get('chainId')}/{pair.get('pairAddress')}"
+    return {
+        "inline_keyboard": [[
+            {"text": "📊 View Chart", "url": url},
+            {"text": "⚡ Boost Token", "url": BOOST_URL},
+        ]]
+    }
 
 
 # ---------- CARD IMAGE (fallback) ----------
@@ -413,10 +432,12 @@ async def build_image(client, pair):
 
 
 # ---------- SENDING ----------
-async def send_with_image(client, caption, image=None):
+async def send_with_image(client, caption, image=None, markup=None):
     """Sends image + caption. True = sent, False = failed, None = no image available."""
     global banner_file_id
     data = {"chat_id": str(MAIN_CHANNEL), "caption": caption, "parse_mode": "HTML"}
+    if markup:
+        data["reply_markup"] = json.dumps(markup)
     files = None
     using_banner = False
 
@@ -454,10 +475,12 @@ async def send_with_image(client, caption, image=None):
 
 
 async def send(client, text, pair=None):
+    markup = build_buttons(pair)
+
     # Try image + caption first. Captions max out at 1024 characters.
     if len(text) <= 1024:
         image = await build_image(client, pair)
-        res = await send_with_image(client, text, image)
+        res = await send_with_image(client, text, image, markup)
         if res is True:
             return True
         # image missing or failed: fall back to the plain text message
@@ -468,6 +491,8 @@ async def send(client, text, pair=None):
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+    if markup:
+        payload["reply_markup"] = markup
     for _ in range(3):
         try:
             r = await client.post(TG_URL, json=payload, timeout=20)
